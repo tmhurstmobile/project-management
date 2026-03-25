@@ -507,6 +507,12 @@
   .thread-item-cat { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
 
   input[type="date"] { color-scheme: dark; }
+
+  /* ── STALENESS BADGES ── */
+  .stale-badge { font-weight: 700; }
+  .stale-amber { background: rgba(196,144,64,0.2); color: var(--amber-bright); border: 1px solid rgba(196,144,64,0.4); }
+  .stale-red { background: rgba(196,96,96,0.2); color: var(--red-bright); border: 1px solid rgba(196,96,96,0.5); animation: stale-pulse 2s ease-in-out infinite; }
+  @keyframes stale-pulse { 0%,100%{opacity:1} 50%{opacity:0.6} }
 </style>
 </head>
 <body>
@@ -549,6 +555,7 @@
         <option value="updated">Last Updated</option>
         <option value="title">Title</option>
       </select>
+      <button id="sort-dir-btn" onclick="toggleSortDir()" style="flex-shrink:0;padding:6px 10px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--text-dim);font-size:13px;cursor:pointer;font-family:'DM Sans',sans-serif;">↑</button>
     </div>
     <div id="project-list"></div>
   </div>
@@ -726,6 +733,54 @@
     }
   };
 
+  // ── RANKING CONSTANTS ──
+  // Category weight: lower = higher priority (Faith first, Church & Ministry last)
+  const CAT_WEIGHT = {
+    'Faith': 0,
+    'Vocation': 1,
+    'Platform': 2,
+    'Household': 3,
+    'Health': 4,
+    'Church & Ministry': 5
+  };
+  // Status weight: lower = higher urgency (In Progress first, Waiting last)
+  const STATUS_WEIGHT = {
+    'In Progress': 0,
+    'Active': 1,
+    'Not Started': 2,
+    'Monitoring': 3,
+    'Suspended': 4,
+    'Resolved': 5,
+    'Waiting': 6,
+    'Complete': 7
+  };
+  const PRIORITY_WEIGHT = { 'High': 0, 'Medium': 1, 'Low': 2, 'Future': 3 };
+
+  // Returns staleness in days if project is in Waiting status, else null
+  function waitingDays(p) {
+    if (p.status !== 'Waiting') return null;
+    const updated = p.updatedAt?.seconds ? p.updatedAt.seconds * 1000 : p.createdAt?.seconds ? p.createdAt.seconds * 1000 : null;
+    if (!updated) return null;
+    return Math.floor((Date.now() - updated) / 86400000);
+  }
+
+  // Master sort score for a project (lower = higher on list)
+  function projectScore(p) {
+    const now = Date.now();
+    // Deadline score: 0 if overdue/today, days/100 if upcoming, 999 if no deadline
+    let deadlineScore = 999;
+    if (p.deadline) {
+      const diff = Math.ceil((new Date(p.deadline) - now) / 86400000);
+      deadlineScore = diff <= 0 ? 0 : diff / 100;
+    }
+    // Waiting items get a heavy penalty — sink to bottom of their tier
+    const waitingPenalty = p.status === 'Waiting' ? 100 : 0;
+    return (CAT_WEIGHT[p.category] ?? 9) * 1000
+         + (STATUS_WEIGHT[p.status] ?? 5) * 10
+         + deadlineScore
+         + waitingPenalty;
+  }
+
   // ── DASHBOARD ──
   window.renderDashboard = function() {
     const el = document.getElementById('dash-content');
@@ -734,19 +789,29 @@
     dateEl.textContent = now.toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'});
 
     const active = state.projects.filter(p => !p.archived);
-    const high = active.filter(p => p.priority === 'High');
-    const waiting = active.filter(p => p.status === 'Waiting' && p.waitingOn?.person);
+
+    // High priority — sorted by master score
+    const high = active
+      .filter(p => p.priority === 'High')
+      .sort((a,b) => projectScore(a) - projectScore(b));
+
+    // Upcoming deadlines in next 14 days
     const soon = active.filter(p => {
       if (!p.deadline) return false;
-      const d = new Date(p.deadline);
-      const diff = (d - now) / 86400000;
-      return diff >= 0 && diff <= 14;
+      const diff = (new Date(p.deadline) - now) / 86400000;
+      return diff >= -1 && diff <= 14;
     }).sort((a,b) => new Date(a.deadline) - new Date(b.deadline));
-    const recent = [...active].sort((a,b) => {
-      const ta = a.updatedAt?.seconds || 0;
-      const tb = b.updatedAt?.seconds || 0;
-      return tb - ta;
-    }).slice(0, 5);
+
+    // Waiting — sorted by staleness (most stale first)
+    const waiting = active
+      .filter(p => p.status === 'Waiting' && p.waitingOn?.person)
+      .sort((a,b) => (waitingDays(b) || 0) - (waitingDays(a) || 0));
+
+    // Recently updated (non-waiting)
+    const recent = [...active]
+      .filter(p => p.status !== 'Waiting')
+      .sort((a,b) => (b.updatedAt?.seconds||0) - (a.updatedAt?.seconds||0))
+      .slice(0, 5);
 
     let html = '';
 
@@ -756,13 +821,14 @@
 
     html += `<div class="dash-section-title">Upcoming Deadlines <span class="dash-count">${soon.length}</span></div>`;
     if (!soon.length) html += `<div class="dash-empty">No deadlines in the next 14 days.</div>`;
-    soon.forEach(p => { html += projectMiniCard(p, true); });
+    soon.forEach(p => { html += projectMiniCard(p); });
 
     html += `<div class="dash-section-title">Waiting On <span class="dash-count">${waiting.length}</span></div>`;
     if (!waiting.length) html += `<div class="dash-empty">Nothing waiting on others.</div>`;
     waiting.forEach(p => { html += projectMiniCard(p); });
 
     html += `<div class="dash-section-title">Recently Updated</div>`;
+    if (!recent.length) html += `<div class="dash-empty">No recent activity.</div>`;
     recent.forEach(p => { html += projectMiniCard(p); });
 
     el.innerHTML = html;
@@ -771,46 +837,70 @@
     });
   };
 
-  function projectMiniCard(p, showDeadline = false) {
+  function projectMiniCard(p) {
     const catBadge = CAT_BADGE[p.category] || 'badge-cat';
     const priBadge = PRIORITY_BADGE[p.priority] || '';
     const stBadge = STATUS_BADGE[p.status] || 'badge-status';
+
+    // Deadline chip
     let deadlineHtml = '';
     if (p.deadline) {
-      const d = new Date(p.deadline);
-      const diff = Math.ceil((d - new Date()) / 86400000);
+      const diff = Math.ceil((new Date(p.deadline) - new Date()) / 86400000);
       const cls = diff < 3 ? 'urgent' : diff < 8 ? 'soon' : '';
       const label = diff < 0 ? 'Overdue' : diff === 0 ? 'Today' : `${diff}d`;
       deadlineHtml = `<span class="deadline-chip ${cls}">📅 ${label}</span>`;
     }
+
+    // Staleness badge for waiting items
+    let staleHtml = '';
+    const days = waitingDays(p);
+    if (days !== null && days >= 7) {
+      const staleClass = days >= 14 ? 'stale-red' : 'stale-amber';
+      staleHtml = `<span class="badge stale-badge ${staleClass}">⏱ ${days}d</span>`;
+    }
+
+    // Waiting on
     let waitHtml = '';
     if (p.waitingOn?.person) {
-      waitHtml = `<div class="waiting-on"><span class="waiting-label">Waiting:</span>${p.waitingOn.person}${p.waitingOn.what ? ' — ' + p.waitingOn.what : ''}</div>`;
+      waitHtml = `<div class="waiting-on"><span class="waiting-label">Waiting:</span>${esc(p.waitingOn.person)}${p.waitingOn.what ? ' — ' + esc(p.waitingOn.what) : ''}</div>`;
     }
+
+    // Next action
     let naHtml = '';
     if (p.nextAction) {
-      naHtml = `<div class="next-action"><span class="next-action-label">→</span>${p.nextAction}</div>`;
+      naHtml = `<div class="next-action"><span class="next-action-label">→</span>${esc(p.nextAction)}</div>`;
     }
+
     return `<div class="card" data-id="${p.id}">
-      <div class="card-title">${p.title}</div>
+      <div class="card-title">${esc(p.title)}</div>
       <div class="card-meta">
         <span class="badge ${catBadge}">${p.category}</span>
         <span class="badge ${priBadge}">${p.priority}</span>
         <span class="badge ${stBadge}">${p.status}</span>
-        ${deadlineHtml}
+        ${deadlineHtml}${staleHtml}
       </div>
       ${waitHtml}${naHtml}
     </div>`;
   }
 
   // ── PROJECTS LIST ──
+  window.state.sortAsc = false; // default: High first
+
+  window.toggleSortDir = function() {
+    state.sortAsc = !state.sortAsc;
+    const btn = document.getElementById('sort-dir-btn');
+    if (btn) btn.textContent = state.sortAsc ? '↓' : '↑';
+    renderProjects();
+  };
+
   window.renderProjects = function() {
     const el = document.getElementById('project-list');
     const filtersEl = document.getElementById('cat-filters');
     const search = (document.getElementById('project-search')?.value || '').toLowerCase();
     const sort = document.getElementById('sort-select')?.value || 'priority';
+    const asc = state.sortAsc;
 
-    // Build filters
+    // Build category filter chips
     const allCats = ['All', ...CATEGORIES];
     filtersEl.innerHTML = allCats.map(c =>
       `<button class="filter-chip ${state.activeCatFilter === c ? 'active' : ''}" onclick="setCatFilter('${c}')">${c}</button>`
@@ -824,14 +914,23 @@
       p.status?.toLowerCase().includes(search)
     );
 
-    const priOrder = {High:0,Medium:1,Low:2,Future:3};
-    if (sort === 'priority') items.sort((a,b) => (priOrder[a.priority]||9) - (priOrder[b.priority]||9));
-    else if (sort === 'deadline') items.sort((a,b) => {
-      if (!a.deadline) return 1; if (!b.deadline) return -1;
-      return new Date(a.deadline) - new Date(b.deadline);
-    });
-    else if (sort === 'updated') items.sort((a,b) => (b.updatedAt?.seconds||0) - (a.updatedAt?.seconds||0));
-    else if (sort === 'title') items.sort((a,b) => a.title?.localeCompare(b.title));
+    const dir = asc ? 1 : -1;
+
+    if (sort === 'priority') {
+      // Use master score for priority sort — respects category, status, deadline, waiting
+      items.sort((a,b) => dir * (projectScore(a) - projectScore(b)));
+    } else if (sort === 'deadline') {
+      items.sort((a,b) => {
+        if (!a.deadline && !b.deadline) return 0;
+        if (!a.deadline) return dir;
+        if (!b.deadline) return -dir;
+        return dir * (new Date(a.deadline) - new Date(b.deadline));
+      });
+    } else if (sort === 'updated') {
+      items.sort((a,b) => dir * ((b.updatedAt?.seconds||0) - (a.updatedAt?.seconds||0)));
+    } else if (sort === 'title') {
+      items.sort((a,b) => dir * (a.title?.localeCompare(b.title)));
+    }
 
     if (!items.length) {
       el.innerHTML = `<div class="empty-state"><div class="empty-state-icon">📋</div><div class="empty-state-text">No projects found.</div></div>`;
