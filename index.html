@@ -531,9 +531,15 @@
 
   <!-- SCREENS -->
   <div id="screen-dashboard" class="screen active">
-    <div class="page-header">
-      <div class="page-title">Dashboard</div>
-      <div class="page-subtitle" id="dash-date"></div>
+    <div class="page-header" style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px">
+      <div>
+        <div class="page-title">Dashboard</div>
+        <div class="page-subtitle" id="dash-date"></div>
+      </div>
+      <button onclick="exportData()" style="flex-shrink:0;margin-top:4px;padding:7px 12px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--text-dim);font-size:12px;font-weight:600;cursor:pointer;font-family:'DM Sans',sans-serif;display:flex;align-items:center;gap:5px;">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        Export
+      </button>
     </div>
     <div id="dash-content"></div>
   </div>
@@ -1458,6 +1464,71 @@
   };
 
   // ── TOAST ──
+  // ── EXPORT ──
+  window.exportData = async function() {
+    showToast('Preparing export…');
+    try {
+      const now = new Date();
+      const dateStr = now.toISOString().slice(0,10);
+
+      // Fetch all projects including their log subcollections
+      const projectsSnap = await getDocs(collection(db, 'projects'));
+      const projectsOut = [];
+      for (const d of projectsSnap.docs) {
+        const project = { id: d.id, ...d.data() };
+        // Convert Firestore timestamps to readable strings
+        if (project.createdAt?.toDate) project.createdAt = project.createdAt.toDate().toISOString();
+        if (project.updatedAt?.toDate) project.updatedAt = project.updatedAt.toDate().toISOString();
+        // Fetch log entries
+        const logSnap = await getDocs(query(
+          collection(db, 'projects', d.id, 'log'),
+          orderBy('timestamp', 'asc')
+        ));
+        project.log = logSnap.docs.map(l => {
+          const entry = l.data();
+          if (entry.timestamp?.toDate) entry.timestamp = entry.timestamp.toDate().toISOString();
+          return entry;
+        });
+        projectsOut.push(project);
+      }
+
+      // Fetch all people
+      const peopleSnap = await getDocs(collection(db, 'people'));
+      const peopleOut = peopleSnap.docs.map(d => {
+        const person = { id: d.id, ...d.data() };
+        if (person.createdAt?.toDate) person.createdAt = person.createdAt.toDate().toISOString();
+        if (person.updatedAt?.toDate) person.updatedAt = person.updatedAt.toDate().toISOString();
+        return person;
+      });
+
+      const exportObj = {
+        exportDate: now.toISOString(),
+        exportedBy: 'TMH Project Management App',
+        summary: {
+          totalProjects: projectsOut.length,
+          activeProjects: projectsOut.filter(p => !p.archived).length,
+          archivedProjects: projectsOut.filter(p => p.archived).length,
+          totalPeople: peopleOut.length,
+        },
+        projects: projectsOut,
+        people: peopleOut
+      };
+
+      const json = JSON.stringify(exportObj, null, 2);
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `tmh-projects-${dateStr}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('Export downloaded');
+    } catch(e) {
+      console.error(e);
+      showToast('Export failed — check console');
+    }
+  };
+
   window.showToast = function(msg) {
     const el = document.getElementById('toast');
     el.textContent = msg;
